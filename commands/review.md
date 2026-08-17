@@ -1,7 +1,7 @@
 ---
 description: "Interactive PR review with parallel agent sweep, self-verification, and triage loop"
 argument-hint: "[PR-number-or-URL] [using <reviewer-name>]"
-allowed-tools: ["Bash", "Read", "Grep", "Glob", "Task", "ToolSearch"]
+allowed-tools: ["Bash", "Read", "Grep", "Glob", "Task", "ToolSearch", "AskUserQuestion", "SendMessage"]
 ---
 
 # Interactive Review Command
@@ -139,18 +139,27 @@ If the review-compiler fails:
 4. If abort, exit gracefully
 
 ### Zero Findings
-If the review-compiler returns zero findings:
+If `total_findings` is 0:
 1. Report: "Clean review — no issues found across N agents."
-2. List which agents were used
+2. List which agents were used, and any that were skipped and why
 3. Exit
+
+If `total_findings` is greater than 0 but `triage_count` is 0, this is not a clean review — there are suggestions and nits. Skip the triage loop and go directly to Phase 4b.
 
 ## Phase 4: Interactive Triage Loop
 
-Process each finding in the order returned by review-compiler (severity-sorted: critical first).
+The review-compiler returns findings in two sections. They are handled differently:
+
+- **`TRIAGE_FINDINGS`** (critical and important) go through the full loop below: independent verification, then a per-finding decision. Process them in the order returned.
+- **`APPENDIX_FINDINGS`** (suggestions and nits) do NOT get verification subagents and do NOT get per-finding prompts. They are presented once, as a single block, in Phase 4b.
+
+This split is the point. A 40-item per-finding loop is 40 interruptions for the user, most of them about naming and comment wording. Never expand the appendix into individual triage steps, and never promote an appendix entry into the triage set to make the review look more substantial.
+
+If `triage_count` is 0 but `appendix_count` is greater than 0, skip straight to Phase 4b.
 
 #### Step 0: Prepare Verification Context (MANDATORY — DO NOT SKIP)
 
-Before launching any verification subagents, extract the actual source code for each finding from the correct branch. The local filesystem may be on a different branch than the PR. Verification agents that read from the wrong branch produce silently wrong results (false retractions).
+Before launching any verification subagents, extract the actual source code for each **triage** finding from the correct branch. Appendix findings are not verified, so do not extract code for them. The local filesystem may be on a different branch than the PR. Verification agents that read from the wrong branch produce silently wrong results (false retractions).
 
 **For PR mode:**
 1. Determine the PR's head branch: `gh pr view <number> --json headRefName -q .headRefName`
@@ -167,14 +176,18 @@ No special preparation needed. The local filesystem IS the correct source. Use t
 
 **On extraction failure (PR mode):** If `git show` fails for a specific finding (file deleted, path wrong, fetch failed), mark that finding as **"unable to verify"**. Do NOT launch a verification subagent for it. Present it to the user with the note: "Verification skipped: could not extract source code from PR branch `<head_branch>` for `<file_path>`." The user decides whether to post or skip without independent verification.
 
-### For EACH Finding, Perform These Steps in Order:
+### For EACH Triage Finding (critical / important only), Perform These Steps in Order:
 
 #### Step 1: Independent Verification via Subagent (MANDATORY — DO NOT SKIP)
 
 This is the most important step. Each finding MUST be independently verified by a fresh subagent before being presented to the user. Do NOT verify findings yourself — delegate to a subagent to avoid confirmation bias.
 
 **Parallel launch (start of Phase 4):**
-At the beginning of the triage loop, launch ALL verification subagents in parallel using multiple Task tool calls in a single message. Use `subagent_type: "general-purpose"` with `model: "haiku"` for each. Run them in the background (`run_in_background: true`) so they execute concurrently. Only launch subagents for findings that have extracted code snippets (Step 0 succeeded).
+At the beginning of the triage loop, launch one verification subagent per triage finding, in parallel — multiple agent-spawning tool calls in a single message, which is what makes them run concurrently. Use `subagent_type: "general-purpose"` with `model: "haiku"` for each. Only launch subagents for triage findings that have extracted code snippets (Step 0 succeeded).
+
+Do not pass `run_in_background` — it is not a parameter the agent-spawning tool accepts. Concurrency comes from batching the calls in one message, nothing else.
+
+Never launch verification subagents for appendix findings. One agent per suggestion and nit is how a small PR turns into dozens of subagent launches.
 
 Each verification subagent receives this prompt:
 
@@ -359,6 +372,39 @@ Maintain running counts throughout the loop:
 - `skipped`: Number of findings skipped by user choice
 - `retracted`: Number of findings retracted as false positives
 - `acknowledged`: Number of findings acknowledged (local mode)
+- `appendix_posted`: Number of appendix entries posted as a single roll-up comment
+- `appendix_skipped`: Number of appendix entries skipped
+
+## Phase 4b: Appendix (Suggestions and Nits)
+
+After the triage loop finishes (or "Skip All Remaining" was selected), present the appendix as one block:
+
+```
+---
+### Appendix — <N> suggestions and nits
+
+These were not individually verified. Lower confidence than the findings above.
+
+- `<file>:<lines>` — <severity> — <one-line summary>
+- `<file>:<lines>` — <severity> — <one-line summary>
+...
+---
+```
+
+Then a single AskUserQuestion for the whole block:
+
+For PR mode:
+- **Post as one comment** — Post the appendix as a single top-level PR comment (`gh pr comment`), not as inline comments
+- **Skip all** — Discard the appendix
+- **Pick some** — The user names which entries they want; post only those, inline, and verify each one first via the Step 1 subagent flow before posting
+
+For Local mode:
+- **Acknowledge** — Note them and move on
+- **Skip all** — Discard
+
+If the user chooses "Post as one comment", post with a soft framing line: "A few smaller observations from the automated sweep, all optional:". Never post appendix entries as individual inline comments without the user explicitly choosing "Pick some" — a wall of nit-level inline comments is worse than not reviewing.
+
+Apply the same response validation as Step 3.5 to this question. An empty or unrecognized response is a HARD HALT, not a default to posting.
 
 ## Phase 5: Summary Report
 
@@ -369,15 +415,18 @@ After all findings have been processed (or "Skip All Remaining" was selected), p
 ## Review Summary
 
 **Mode:** <PR #N | Local>
-**Agents Used:** <N agents>
-**Total Findings:** <N>
+**Agents Used:** <comma-separated exact subagent_type values> (<N> lanes)
+**Agents Skipped:** <name: reason, or "none">
+**Findings:** <raw_findings> raw → <total_findings> after merge → <triage_count> triaged, <appendix_count> in appendix
 
-| Action        | Count |
-|---------------|-------|
-| Posted        | <N>   |
-| Edited+Posted | <N>   |
-| Skipped       | <N>   |
-| Retracted     | <N>   |
+| Action           | Count |
+|------------------|-------|
+| Posted           | <N>   |
+| Edited+Posted    | <N>   |
+| Skipped          | <N>   |
+| Retracted        | <N>   |
+| Appendix posted  | <N>   |
+| Appendix skipped | <N>   |
 
 ### Posted Comments
 <for each posted comment:>
@@ -482,4 +531,10 @@ These rules are hard constraints. Violating any of them is a bug in the review p
 
 7. **Respect "Skip All Remaining."** When the user says stop, stop. Don't continue processing findings.
 
-8. **ALWAYS validate AskUserQuestion responses before acting.** After every AskUserQuestion call in the triage loop, confirm the response contains a recognized option label ("Post", "Edit", "Skip", "Skip All Remaining", "Acknowledge"). If the response is empty, unrecognized, or appears auto-resolved, HALT the entire review immediately. Do not post, do not continue to the next finding, do not proceed. This prevents runaway posting when user interaction is bypassed.
+8. **NEVER expand the appendix into per-finding triage.** Suggestions and nits get one collective decision in Phase 4b. No verification subagents, no individual prompts, no promotion into the triage set.
+
+9. **Report the volume honestly.** Always show `raw_findings → total_findings → triage_count` in the summary. If merging collapsed 60 raw findings into 12, the user should see that; if it collapsed 60 into 55, that is a signal the dedup is broken and the user should see that too.
+
+10. **If `agents_used` contains a name that isn't an installed subagent type, the sweep is invalid.** That means the compiler fabricated a lane by dispatching a generalist under a specialist's name. Report it to the user and offer to re-run rather than triaging findings from an invented reviewer.
+
+11. **ALWAYS validate AskUserQuestion responses before acting.** After every AskUserQuestion call in the triage loop, confirm the response contains a recognized option label ("Post", "Edit", "Skip", "Skip All Remaining", "Acknowledge"). If the response is empty, unrecognized, or appears auto-resolved, HALT the entire review immediately. Do not post, do not continue to the next finding, do not proceed. This prevents runaway posting when user interaction is bypassed.

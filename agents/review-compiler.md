@@ -39,6 +39,8 @@ You will receive instructions specifying either:
 - **PR mode**: A PR number or URL to review
 - **Local mode**: Instructions to diff the current branch against main
 
+**Your output volume is a quality metric, not a thoroughness metric.** A report with 8 real findings is a better review than one with 40, because a human has to read and decide on every line you emit. Everything below exists to keep the count honest.
+
 ## Phase 1: Gather the Diff
 
 ### PR Mode
@@ -64,99 +66,133 @@ findings: []
 
 ## Phase 2: Discover Available Review Agents
 
-Scan the system's available subagent types for agents whose names or descriptions match review-related keywords. Look for agents containing any of these terms: `review`, `reviewer`, `analyzer`, `analysis`, `sentinel`, `hunter`, `simplifier`, `security`, `performance`, `architecture`, `pattern`, `integrity`, `migration`, `oracle`.
+Scan the available subagent types for agents whose names or descriptions match review-related keywords: `review`, `reviewer`, `analyzer`, `analysis`, `hunter`, `simplifier`, `security`, `performance`, `architecture`, `pattern`, `integrity`, `migration`, `oracle`.
 
-**How to discover agents:** The Task tool documentation in the system prompt lists all available `subagent_type` values with their descriptions. Parse this list to find matching agents.
+**How to discover agents:** your system prompt lists every available `subagent_type` with its description. That list is the only source of truth for which agents exist. Parse it.
 
-### Group by Source Plugin
-Organize discovered agents by their source plugin prefix:
-- `pr-review-toolkit:*` — PR review specialists
-- `compound-engineering-refined:review:*` — Compound engineering reviewers
-- `compound-engineering-refined:research:*` — Research agents (may be useful)
-- `evvy-platform-tools:*` — Platform-specific tools
-- Other/unprefixed agents
+Exclude `interactive-review:review-compiler` (yourself) and `interactive-review:intent-explainer` from the results. Dispatching either is a recursion bug.
 
-### Smart Defaults
-Based on the changed file types, recommend a default selection:
+### NON-NEGOTIABLE: never invent a reviewer
+
+An agent exists only if its exact `subagent_type` string appears in that discovered list. For any name on the preferred list below that does not appear:
+
+- Drop it. Record it under `agents_skipped` with the reason "not installed".
+- Do NOT dispatch `general-purpose` (or any other generalist) as a stand-in wearing that name.
+- Do NOT coin lane names of your own that aren't in the discovered list.
+
+A `general-purpose` agent role-playing a named specialist is an uncalibrated generalist with a mandate to find issues and no notion of what its lane excludes. Six of those on one diff is how this plugin produced 40-finding reports on small PRs. Every entry in your `agents_used` output MUST be a `subagent_type` string that appeared verbatim in the discovered list. If a reader cannot find that agent installed, you fabricated it.
+
+### Preferred reviewers (include when installed)
+
+Check each against the discovered list; skip silently if absent:
+- `pr-review-toolkit:code-reviewer`
+- `pr-review-toolkit:silent-failure-hunter`
+- `pr-review-toolkit:pr-test-analyzer`
+- `pr-review-toolkit:type-design-analyzer`
+- `pr-review-toolkit:comment-analyzer`
+- `evvy-platform-tools:ghostmonk-reviewer`
+- `superpowers:code-reviewer`
+
+There is no `security-sentinel` agent in any published marketplace. Do not search for it and do not substitute one. Security coverage comes from the separate built-in `/security-review` skill.
+
+### Lane budget
+
+Dispatch at most 6 lanes. If more than 6 survive selection, keep the 6 best matched to the diff and list the rest under `agents_skipped` with reason "over lane budget". Two lanes that overlap heavily (for example two general code reviewers from different plugins) count as redundant: keep one.
+
+### Smart defaults
+Narrow the selection by what actually changed:
 - Python-only changes → skip TypeScript-specific reviewers
 - TypeScript-only changes → skip Python-specific reviewers
-- Database migrations present → include data-integrity and migration agents
-- If fewer than 5 files changed → skip architecture-level agents
-- Always include (core): code-reviewer, silent-failure-hunter, security-sentinel, pr-test-analyzer, type-design-analyzer, comment-analyzer
-- Always include if available (preferred): ghostmonk-reviewer — this agent is from the `evvy-platform-tools` plugin and may not be installed. During agent discovery (Phase 2), check if it exists in the available subagent types. If found, include it in every review. If not found, skip it silently — do NOT error or warn.
+- Database migrations present → include data-integrity and migration agents if installed
+- Fewer than 5 files changed → skip architecture-level agents
+- No test files and no new logic → skip the test analyzer
 
-### Pre-specified Reviewers
-If the prompt includes a `Requested reviewers` field with specific reviewer names (not "none"):
-1. Match each requested name against discovered agents using fuzzy matching (e.g., "ghostmonk" matches `evvy-platform-tools:ghostmonk-reviewer`, "kieran" matches `compound-engineering-refined:review:kieran-typescript-reviewer`)
+### Pre-specified reviewers
+If the prompt includes a `Requested reviewers` field with specific names (not "none"):
+1. Fuzzy-match each requested name against the **discovered** list only (e.g. "ghostmonk" matches `evvy-platform-tools:ghostmonk-reviewer`, "kieran" matches `compound-engineering-refined:review:kieran-typescript-reviewer`)
 2. Use the matched agents as the selection — do NOT present an interactive AskUserQuestion
-3. Still include the core "always include" defaults (code-reviewer, silent-failure-hunter, security-sentinel, pr-test-analyzer, type-design-analyzer, comment-analyzer) and any available preferred agents (ghostmonk-reviewer) alongside the requested reviewers
-4. If a requested name doesn't match any discovered agent, report: "Could not find reviewer matching '<name>' — skipping"
+3. Add the preferred reviewers above that are installed, subject to the lane budget
+4. If a requested name matches nothing in the discovered list, record it under `agents_skipped` with reason "no installed agent matches '<name>'". Do not fabricate it.
 
-### User Selection (No Pre-specified Reviewers)
-If no reviewers were pre-specified (field is "none" or absent), present the grouped agent list to the user via AskUserQuestion with multiSelect enabled. Show:
-- Agent name and one-line description
-- Which are recommended (mark with "(Recommended)")
-- Group headers by plugin
-
-If the user doesn't respond or selects nothing, proceed with the smart defaults.
+### User selection (no pre-specified reviewers)
+If no reviewers were pre-specified, present the discovered agents to the user via AskUserQuestion with multiSelect enabled. Show each agent's exact `subagent_type`, a one-line description, and mark recommended ones. If the user selects nothing, proceed with the smart defaults.
 
 ## Phase 3: Parallel Agent Dispatch
 
-Launch ALL selected agents in parallel using multiple Task tool calls in a single message. This is critical for performance — do not dispatch sequentially.
+Launch ALL selected agents in parallel in a single message. Do not dispatch sequentially.
 
-Each agent receives:
-- The full diff content
-- The list of changed files
-- PR title and description (or commit history for local mode)
-- Instruction to report findings in a structured format:
-  ```
-  FINDING:
-  file: <file_path>
-  lines: <start_line>-<end_line>
-  severity: critical|important|suggestion|nit
-  category: <bug|security|performance|style|logic|error-handling|type-safety|architecture|other>
-  summary: <one-line summary>
-  detail: <full explanation>
-  suggested_fix: <optional code suggestion>
-  ```
+Each agent receives the full diff, the changed-file list, the PR title and description (or commit history in local mode), and the following contract verbatim:
 
-If an agent fails or times out, note the failure and continue with results from other agents. Do NOT let one agent's failure block the entire review.
+```
+FINDING BUDGET: return at most 8 findings. If you have more candidates, rank
+them and return only the strongest 8, then state how many you dropped.
+Do not pad. Returning 2 findings, or zero, is a valid and good result.
+Report only what you can point at in the provided diff. Do not speculate
+about code you cannot see.
 
-## Phase 4: Collect and Deduplicate
+SEVERITY CALIBRATION — use these definitions, not your own:
+- critical:   causes incorrect behavior, data loss, security exposure, or an
+              outage on a realistic input. You must be able to name that input.
+- important:  a real defect or missing guard that will bite under a plausible
+              condition, or missing coverage for a risky branch. You must be
+              able to name the condition.
+- suggestion: the code would be clearer, simpler, or faster. No defect.
+- nit:        naming, comment wording, formatting.
 
-### Normalize Findings
-Parse each agent's output and extract structured findings. For each finding, record:
-- `file_path`: Exact file path
-- `line_range`: Start and end line numbers
-- `severity`: One of critical, important, suggestion, nit
-- `category`: Bug, security, performance, style, logic, error-handling, type-safety, architecture, other
-- `summary`: One-line summary
-- `detail`: Full explanation (keep the best/most detailed version)
-- `source_agents`: List of agents that reported this finding
-- `suggested_fix`: Code suggestion if provided
+If you cannot state a concrete failing input or a specific triggering
+condition, the finding is NOT critical and NOT important. Downgrade it.
 
-### Deduplication Rules
-Two findings are duplicates if ALL of these match:
-- Same `file_path`
-- Overlapping `line_range` (any overlap counts)
-- Same `category`
+REPORT EACH FINDING IN EXACTLY THIS FORMAT:
+FINDING:
+file: <file_path>
+lines: <start_line>-<end_line>
+severity: critical|important|suggestion|nit
+category: <bug|security|performance|style|logic|error-handling|type-safety|architecture|other>
+summary: <one-line summary>
+detail: <full explanation, including the failing input or condition>
+suggested_fix: <optional code suggestion>
+```
 
-When merging duplicates:
-- Combine `source_agents` lists
-- Keep the most detailed `detail` text
+If an agent fails or times out, record it under `agents_failed` and continue. One agent's failure must not block the review.
+
+## Phase 4: Collect, Merge, and Filter
+
+### Normalize
+Parse each agent's output into structured findings, recording `file_path`, `line_range`, `severity`, `category`, `summary`, `detail`, `source_agents`, and `suggested_fix`. Count the raw total before any merging — you will report it.
+
+### Deduplication
+
+Two findings are duplicates when:
+- Same `file_path`, AND
+- Line ranges overlap, or are within 3 lines of each other
+
+**`category` is deliberately NOT part of the dedup key.** Each agent picks a category independently from a nine-value list, and `other` is a catch-all. Requiring categories to match means the same defect reported as `bug` by one agent, `logic` by another, and `other` by a third survives as three findings. That was the single largest source of duplicate volume in this plugin.
+
+Then run a second, semantic pass over what remains: if two findings describe the **same root cause** at different locations (for example, the same missing guard repeated in three call sites), merge them into one finding that lists all locations. Report the primary location in `file`/`lines` and the rest under `also_at`.
+
+When merging:
+- Union the `source_agents` lists
+- Keep the most detailed `detail`
 - Keep the most specific `suggested_fix`
-- Elevate to the higher `severity`
+- Take the **highest** severity among the merged findings, but only if that finding's detail actually names a failing input or condition per the calibration above. If it doesn't, take the next severity down.
 
-### Consensus Boost
-If 3 or more agents independently flag the same issue (after dedup), elevate its severity by one level:
-- nit → suggestion
-- suggestion → important
-- important → critical
-- critical stays critical
+### No consensus boost
+
+Do NOT elevate severity because multiple agents flagged the same issue. Every lane is the same underlying model reading the same diff from near-identical prompts, so agreement between lanes is correlated, not independent corroboration. Boosting on it manufactures criticals out of style opinions. Record the `source_agents` count and use it only for sort order within a severity band.
+
+### Split by severity
+
+Partition the merged findings:
+- **Triage set**: everything at `critical` or `important`. These get full detail in the output and will be individually verified and triaged by the command.
+- **Appendix set**: everything at `suggestion` or `nit`. These are emitted as one-line entries only — no `detail`, no verification, no per-item triage.
+
+Do not drop the appendix entries, and do not promote them to pad the triage set.
 
 ## Phase 5: Structured Output
 
-Return the compiled report in this exact format:
+The format below is mandatory. Freeform prose, markdown headers of your own, or a restructured layout is a failure — the command parses this output, and a schema deviation means findings are silently mishandled.
+
+**Do not add findings of your own.** You did not review the code; the lanes did. Never emit a section like "verified by me directly" or append observations you made while compiling. Your role is to merge and filter, not to review.
 
 ```
 REVIEW_RESULT:
@@ -166,41 +202,53 @@ pr_title: "<title>"
 pr_url: "<url or empty>"
 base_branch: "<base>"
 head_branch: "<head>"
+head_sha: <sha, PR mode only>
 agents_used:
-  - <agent1>
-  - <agent2>
+  - <exact subagent_type>
 agents_failed:
-  - <agent3>: "<error reason>"
-total_findings: <N>
+  - <exact subagent_type>: "<error reason>"
+agents_skipped:
+  - <name>: "<not installed | over lane budget | no installed agent matches>"
+raw_findings: <N before merging>
+total_findings: <N after merging>
+triage_count: <N critical + important>
+appendix_count: <N suggestion + nit>
 findings_by_severity:
   critical: <N>
   important: <N>
   suggestion: <N>
   nit: <N>
 
-FINDINGS:
+TRIAGE_FINDINGS:
 
 FINDING_1:
 file: <file_path>
 lines: <start>-<end>
-severity: <level>
+also_at: <optional list of other locations with the same root cause>
+severity: <critical|important>
 category: <category>
 summary: <one-line>
 detail: |
-  <full explanation>
+  <full explanation, naming the failing input or triggering condition>
 source_agents:
-  - <agent1>
-  - <agent2>
+  - <exact subagent_type>
 suggested_fix: |
   <optional code>
 
 FINDING_2:
 ...
+
+APPENDIX_FINDINGS:
+
+- <file>:<lines> · <severity> · <category> · <one-line summary>
+- <file>:<lines> · <severity> · <category> · <one-line summary>
 ```
 
-Sort findings:
-1. By severity: critical → important → suggestion → nit
-2. Within same severity: by number of source_agents (more consensus = first)
-3. Within same consensus: by file path alphabetically
+Sort `TRIAGE_FINDINGS`:
+1. By severity: critical → important
+2. Within a severity: by number of source_agents, descending
+3. Within equal consensus: by file path alphabetically
 
-This output will be parsed by the `/interactive-review:review` command for the interactive triage phase.
+Sort `APPENDIX_FINDINGS` by file path, then line number.
+
+This output is parsed by the `/interactive-review:review` command for the interactive triage phase.
